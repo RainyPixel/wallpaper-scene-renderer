@@ -541,9 +541,12 @@ void InitContext(ParseContext& context, fs::VFS& vfs, wpscene::WPScene& sc) {
 
 void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
     auto& wpimgobj = img_obj;
-    if (! wpimgobj.visible) return;
+    auto& vfs      = *context.vfs;
 
-    auto& vfs = *context.vfs;
+    // Invisible nodes are processed as offscreen dependency nodes:
+    // their output is written to a per-node RT (not the main scene output) so
+    // that compose layers can reference it via _rt_imageLayerComposite_XXX_a → _rt_link_XXX.
+    bool isOffscreen = ! wpimgobj.visible;
 
     // coloBlendMode load passthrough manaully
     if (wpimgobj.colorBlendMode != 0) {
@@ -561,13 +564,16 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         wpimgobj.effects.push_back(colorEffect);
     }
 
+    // Count effects after colorBlendMode may have added one
     int32_t count_eff = 0;
     for (const auto& wpeffobj : wpimgobj.effects) {
         if (wpeffobj.visible) count_eff++;
     }
     bool hasEffect = count_eff > 0;
     // skip no effect fullscreen layer
-    if (! hasEffect && wpimgobj.fullscreen) return;
+    if (! hasEffect && wpimgobj.fullscreen) {
+        return;
+    }
 
     bool hasPuppet = ! wpimgobj.puppet.empty();
     (void)hasPuppet;
@@ -575,7 +581,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
     bool isCompose = (wpimgobj.image == "models/util/composelayer.json");
     // skip no effect compose layer
     // it's not the correct behaviour, but do it for now
-    if (! hasEffect && isCompose) return;
+    if (! hasEffect && isCompose) {
+        return;
+    }
 
     std::unique_ptr<WPMdl> puppet;
     if (! wpimgobj.puppet.empty()) {
@@ -596,6 +604,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                                                  Vector3f(wpimgobj.angles.data()));
     LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
     spImgNode->ID() = wpimgobj.id;
+    spImgNode->SetOffscreen(isOffscreen);
 
     SceneMaterial     material;
     WPShaderValueData svData;
@@ -628,7 +637,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                            &material,
                            &svData,
                            &shaderInfo)) {
-            LOG_ERROR("load imageobj '%s' material faild", wpimgobj.name.c_str());
+            LOG_ERROR("load imageobj id=%d '%s' material failed", wpimgobj.id, wpimgobj.name.c_str());
             return;
         };
         LoadConstvalue(material, wpimgobj.material, shaderInfo);
@@ -734,6 +743,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             spImgNode.get(), wpimgobj.size[0], wpimgobj.size[1], effect_ppong_a, effect_ppong_b);
         {
             imgEffectLayer->SetFinalBlend(imgBlendMode);
+            imgEffectLayer->SetOffscreen(isOffscreen);
             imgEffectLayer->FinalMesh().ChangeMeshDataFrom(effct_final_mesh);
             imgEffectLayer->FinalNode().CopyTrans(*spImgNode);
             if (isCompose) {
@@ -753,6 +763,11 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                 scene.renderTargets[effect_ppong_a].bind = { .enable = true, .screen = true };
             }
             scene.renderTargets[effect_ppong_b] = scene.renderTargets.at(effect_ppong_a);
+            if (isOffscreen) {
+                // Dedicated RT for the final output of invisible dependency nodes.
+                scene.renderTargets[GenOffscreenRT(wpimgobj.id)] =
+                    scene.renderTargets.at(effect_ppong_a);
+            }
         }
 
         int32_t i_eff = -1;
@@ -894,6 +909,16 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             }
         }
     }
+    // Invisible nodes without effects still need an offscreen RT so their output
+    // can be referenced via link tex by compose layers.
+    if (isOffscreen && ! hasEffect) {
+        auto& scene = *context.scene;
+        scene.renderTargets[GenOffscreenRT(wpimgobj.id)] = {
+            .width      = (uint16_t)wpimgobj.size[0],
+            .height     = (uint16_t)wpimgobj.size[1],
+            .allowReuse = true,
+        };
+    }
     context.scene->sceneGraph->AppendChild(spImgNode);
 }
 
@@ -946,6 +971,10 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
     auto& particle_obj = *p_particle_obj;
     auto& vfs          = *context.vfs;
 
+    if (particle_obj.renderers.empty()) {
+        LOG_ERROR("particle '%s' has no renderers, skipping", wppartobj.name.c_str());
+        return;
+    }
     auto wppartRenderer = particle_obj.renderers.at(0);
     bool render_rope    = sstart_with(wppartRenderer.name, "rope");
     bool hastrail       = send_with(wppartRenderer.name, "trail");
@@ -993,13 +1022,20 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
         shaderInfo.combos["SPRITESHEETBLEND"] = "1";
     }
 
-    if (! LoadMaterial(vfs,
-                       particle_obj.material,
-                       context.scene.get(),
-                       spNode.get(),
-                       &material,
-                       &svData,
-                       &shaderInfo)) {
+    bool mat_ok = false;
+    try {
+        mat_ok = LoadMaterial(vfs,
+                              particle_obj.material,
+                              context.scene.get(),
+                              spNode.get(),
+                              &material,
+                              &svData,
+                              &shaderInfo);
+    } catch (const std::exception& e) {
+        LOG_ERROR("load particleobj '%s' material exception: %s",
+                  wppartobj.name.c_str(), e.what());
+    }
+    if (! mat_ok) {
         LOG_ERROR("load particleobj '%s' material faild", wppartobj.name.c_str());
         return;
     }
@@ -1094,7 +1130,6 @@ void AddWPObject(std::vector<WPObjectVar>& objs, const nlohmann::json& json_obj,
         LOG_ERROR("parse scene object failed, name: %s", wpobj.name.c_str());
         return;
     }
-    if (! wpobj.visible) return;
     objs.push_back(wpobj);
 }
 } // namespace

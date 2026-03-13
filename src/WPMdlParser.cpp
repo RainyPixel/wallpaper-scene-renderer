@@ -107,7 +107,28 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
         for (auto& v : id) v = f.ReadUint16();
     }
 
-    mdl.mdls = ReadMDLVesion(f);
+    // Newer MDL formats (MDLV >= 23 / PKGV0022+) insert extra sections between
+    // the mesh data and the skeleton.  Scan forward byte-by-byte for the "MDLS"
+    // tag rather than assuming it immediately follows the index data.
+    {
+        char ring[4] = { 0, 0, 0, 0 };
+        char c;
+        while (f.Read(&c, 1) == 1) {
+            ring[0] = ring[1];
+            ring[1] = ring[2];
+            ring[2] = ring[3];
+            ring[3] = c;
+            if (ring[0] == 'M' && ring[1] == 'D' && ring[2] == 'L' && ring[3] == 'S') {
+                // Read the remaining 5 bytes of the 9-byte version tag (4 digits + NUL).
+                char ver_tail[6] = {};
+                f.Read(ver_tail, 5);
+                int v = 0;
+                std::from_chars(ver_tail, ver_tail + 4, v);
+                mdl.mdls = v;
+                break;
+            }
+        }
+    }
 
     size_t bones_file_end = f.ReadUint32();
     (void)bones_file_end;
@@ -127,10 +148,9 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
         f.ReadInt32(); // unk
 
         bone.parent = f.ReadUint32();
-        assert(bone.parent < i || bone.noParent());
         if (bone.parent >= i && ! bone.noParent()) {
-            LOG_ERROR("mdl wrong bone parent index %d", bone.parent);
-            return false;
+            LOG_ERROR("mdl wrong bone parent index %d, treating as root bone", bone.parent);
+            bone.parent = 0xFFFFFFFFu;
         }
 
         uint32_t size = f.ReadUint32();
@@ -305,11 +325,19 @@ void WPMdlParser::GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl) {
                               { WE_IN_TEXCOORD.data(), VertexType::FLOAT2 } },
                             mdl.vertexs.size());
 
+    // Clamp blend indices to [0, bone_count-1] to prevent OOB GPU array access in
+    // g_Bones[a_BlendIndices.x] which causes VK_ERROR_DEVICE_LOST on strict GPU drivers.
+    // Unused slots in the MDL may carry sentinel values (e.g. 0xFF) with weight=0.
+    uint32_t bone_count = mdl.puppet ? (uint32_t)mdl.puppet->bones.size() : 1u;
+
     std::array<float, 16> one_vert;
-    auto                  to_one = [](const WPMdl::Vertex& in, decltype(one_vert)& out) {
+    auto                  to_one = [bone_count](const WPMdl::Vertex& in, decltype(one_vert)& out) {
         uint offset = 0;
         memcpy(out.data() + 4 * (offset++), in.position.data(), sizeof(in.position));
-        memcpy(out.data() + 4 * (offset++), in.blend_indices.data(), sizeof(in.blend_indices));
+        std::array<uint32_t, 4> safe_indices;
+        for (int j = 0; j < 4; j++)
+            safe_indices[j] = in.blend_indices[j] < bone_count ? in.blend_indices[j] : 0u;
+        memcpy(out.data() + 4 * (offset++), safe_indices.data(), sizeof(safe_indices));
         memcpy(out.data() + 4 * (offset++), in.weight.data(), sizeof(in.weight));
         memcpy(out.data() + 4 * (offset++), in.texcoord.data(), sizeof(in.texcoord));
     };

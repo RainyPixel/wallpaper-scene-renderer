@@ -138,6 +138,14 @@ static void ToGraphPass(SceneNode* node, std::string_view output, i32 imgId, Ext
         }
     }
 
+    // Invisible nodes without effects render to an offscreen RT so they don't
+    // composite into the main scene but remain accessible via id_link_map.
+    std::string offscreen_output;
+    if (imgeff == nullptr && node->IsOffscreen()) {
+        offscreen_output = GenOffscreenRT(imgId);
+        output           = offscreen_output;
+    }
+
     std::string passName = material->name;
 
     rgraph.addPass<vulkan::CustomShaderPass>(
@@ -188,7 +196,7 @@ static void ToGraphPass(SceneNode* node, std::string_view output, i32 imgId, Ext
                                                           .type = rg::TexNode::TexType::Temp },
                                       true);
             builder.write(output_node);
-            if (output == SpecTex_Default) {
+            if (output == SpecTex_Default || output == GenOffscreenRT(imgId)) {
                 extra.id_link_map[(usize)imgId] = output_node;
             }
         });
